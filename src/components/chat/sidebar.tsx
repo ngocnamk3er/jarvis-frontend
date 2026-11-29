@@ -1,9 +1,11 @@
 "use client"
 
-import { FolderOpen, KeyRound, LogOut, MessageSquare, Plus, Search, Trash2, UserRound, Workflow } from "lucide-react"
+import { FolderOpen, KeyRound, LogOut, MessageSquare, Plus, Search, ShieldCheck, Trash2, UserRound, Workflow } from "lucide-react"
 import Link from "next/link"
 import { useSession, signIn } from "next-auth/react"
+import { useMe } from "@/hooks/use-me"
 import { cn } from "@/lib/utils"
+import { isStaff, PERM } from "@/types/me"
 import { logout } from "@/lib/logout"
 import { Conversation } from "@/types/chat"
 
@@ -47,6 +49,7 @@ function SpinnerIcon({ className }: { className?: string }) {
 
 export function Sidebar({ conversations, activeId, loadingThreadIds, onNewChat, onSelect, onDelete, onOpenFiles, loadFailed, onRetryLoad }: Props) {
   const { data: session } = useSession()
+  const { me, can } = useMe()
   const displayName = session?.user?.name ?? session?.user?.email ?? "Account"
   const initial = displayName.charAt(0).toUpperCase()
 
@@ -131,13 +134,24 @@ export function Sidebar({ conversations, activeId, loadingThreadIds, onNewChat, 
           <FolderOpen className="size-3.5 opacity-70" />
           Files
         </button>
-        <Link
-          href="/flows"
-          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl text-[13px] font-medium text-gray-500 hover:bg-gray-50 transition-colors"
-        >
-          <Workflow className="size-3.5 opacity-70" />
-          Flows
-        </Link>
+        {can(PERM.FLOWS) && (
+          <Link
+            href="/flows"
+            className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl text-[13px] font-medium text-gray-500 hover:bg-gray-50 transition-colors"
+          >
+            <Workflow className="size-3.5 opacity-70" />
+            Flows
+          </Link>
+        )}
+        {isStaff(me) && (
+          <Link
+            href="/admin"
+            className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl text-[13px] font-medium text-gray-500 hover:bg-gray-50 transition-colors"
+          >
+            <ShieldCheck className="size-3.5 opacity-70" />
+            Admin
+          </Link>
+        )}
         <button
           onClick={editProfile}
           className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl text-[13px] font-medium text-gray-500 hover:bg-gray-50 transition-colors"

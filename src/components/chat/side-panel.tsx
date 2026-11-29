@@ -1,7 +1,9 @@
 "use client"
 
 import { ChevronLeft, ChevronRight, FlaskConical, Gauge, HardDrive, Plug, Workflow } from "lucide-react"
+import { useMe } from "@/hooks/use-me"
 import { ContextBreakdown, ResearchTask } from "@/types/chat"
+import { PERM } from "@/types/me"
 import { ContextSection } from "./context-panel"
 import { FlowsSection } from "./flows-section"
 import { McpSection } from "./mcp-section"
@@ -23,6 +25,8 @@ export function SidePanel({
   context: { total: number; window: number; modelName: string; breakdown: ContextBreakdown | null } | null
 }) {
   const running = tasks.filter((t) => t.status === "running").length
+  // Own models, MCP servers and flows are a builder's (jarvis-backend app/core/rbac.py).
+  const { can } = useMe()
 
   if (!open) {
     return (
@@ -36,8 +40,8 @@ export function SidePanel({
         </button>
         {context && <Gauge className="size-4 text-gray-400" />}
         {threadId && <HardDrive className="size-4 text-gray-400" />}
-        <Plug className="size-4 text-gray-400" />
-        <Workflow className="size-4 text-gray-400" />
+        {can(PERM.MCP) && <Plug className="size-4 text-gray-400" />}
+        {can(PERM.FLOWS) && <Workflow className="size-4 text-gray-400" />}
         {tasks.length > 0 && <FlaskConical className="size-4 text-gray-400" />}
         {running > 0 && (
           <span className="flex size-5 items-center justify-center rounded-full bg-[#5661f6] text-[10px] font-semibold text-white">
@@ -62,9 +66,9 @@ export function SidePanel({
       <div className="flex-1 overflow-y-auto">
         {context && <ContextSection {...context} />}
         {threadId && <SandboxSection key={threadId} threadId={threadId} isLoading={isLoading} />}
-        <ModelsSection />
-        <McpSection threadId={threadId} />
-        <FlowsSection />
+        {can(PERM.MODELS) && <ModelsSection />}
+        {can(PERM.MCP) && <McpSection threadId={threadId} />}
+        {can(PERM.FLOWS) && <FlowsSection />}
         {tasks.length > 0 && <ResearchSection tasks={tasks} />}
       </div>
     </aside>
