@@ -205,6 +205,8 @@ export type StreamEvent =
   | ({ type: "usage" } & TokenUsage)
   | { type: "context_tokens"; tokens: number }
   | { type: "stopped" }
+  // A turn replayed after a reload reaching the point where it was resumed (a bash approval, a clarifying answer).
+  | { type: "resumed" }
   | { type: "done" }
   | { type: "error"; message: string }
 

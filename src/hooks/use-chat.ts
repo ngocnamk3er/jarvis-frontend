@@ -1,11 +1,12 @@
 "use client"
 
-import { useState, useCallback, useEffect } from "react"
+import { useState, useCallback, useEffect, useRef } from "react"
 import { useSession } from "next-auth/react"
 import { apiFetch } from "@/lib/api-client"
 import { canResendChat } from "@/lib/api-resilience"
 import { applyFlowNode, settleFlowSteps } from "@/lib/flow-steps"
-import { Message, MessagePart, StreamEvent, ThinkingEffort, ToolCall, Model, PendingHitl, PendingClarify } from "@/types/chat"
+import { followRun, parseSSELine, watchPath, type FollowOutcome, type ReadResult } from "@/lib/run-stream"
+import { Message, MessagePart, ThinkingEffort, ToolCall, Model, PendingHitl, PendingClarify } from "@/types/chat"
 
 // ── Module-level per-thread storage (persists across conversation switches) ──
 const _msgs = new Map<string, Message[]>()
@@ -66,11 +67,6 @@ function makeId() {
   return Math.random().toString(36).slice(2)
 }
 
-function parseSSELine(line: string): StreamEvent | null {
-  if (!line.startsWith("data: ")) return null
-  try { return JSON.parse(line.slice(6)) as StreamEvent } catch { return null }
-}
-
 function findStreamingToolByIndex(parts: MessagePart[], chunkIndex: number): number {
   for (let i = parts.length - 1; i >= 0; i--) {
     const p = parts[i]
@@ -79,14 +75,27 @@ function findStreamingToolByIndex(parts: MessagePart[], chunkIndex: number): num
   return -1
 }
 
+// Tool badges still running when a turn paused for the user (a bash approval, a clarifying question): resuming replays
+// that call from scratch under a new run_id, so their own tool_end never comes. Marked done; the resumed run adds a
+// fresh badge for the retried call.
+function settleOpenTools(parts: MessagePart[]): MessagePart[] {
+  return parts.map(p => p.type === "tool" && p.tool.status !== "done" ? { ...p, tool: { ...p.tool, status: "done" as const } } : p)
+}
+
 // ── Standalone stream processor ───────────────────────────────────────────────
 // Captured threadId ensures updates go to the right thread even if user switched away.
-async function runStream(body: ReadableStream<Uint8Array>, threadId: string, targetMsgId: string) {
+// Reads one response to its end and says how far it got (see lib/run-stream.ts). Never throws: a cut connection is
+// just an end without `done`, which the caller picks up again from the last event id.
+async function runStream(body: ReadableStream<Uint8Array>, threadId: string, targetMsgId: string): Promise<ReadResult> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ""
   let batchId = 0
   let prevEventType = ""
+  let ended = false
+  let lastEventId: string | null = null
+  // An event's id comes on the line before its data; it counts as read only once that data has been applied.
+  let pendingId: string | null = null
 
   function updateMsg(updater: (m: Message) => Message) {
     _msgs.set(threadId, (_msgs.get(threadId) ?? []).map(m => m.id === targetMsgId ? updater(m) : m))
@@ -94,7 +103,13 @@ async function runStream(body: ReadableStream<Uint8Array>, threadId: string, tar
   }
 
   while (true) {
-    const { done, value } = await reader.read()
+    let chunk: ReadableStreamReadResult<Uint8Array>
+    try {
+      chunk = await reader.read()
+    } catch {
+      break // the connection was cut: the caller picks the turn up again after lastEventId
+    }
+    const { done, value } = chunk
     if (done) break
 
     buffer += decoder.decode(value, { stream: true })
@@ -102,8 +117,13 @@ async function runStream(body: ReadableStream<Uint8Array>, threadId: string, tar
     buffer = lines.pop() ?? ""
 
     for (const line of lines) {
-      const event = parseSSELine(line.trim())
-      if (!event) continue
+      const parsed = parseSSELine(line.trim())
+      if (!parsed) continue
+      if (parsed.kind === "id") {
+        pendingId = parsed.id
+        continue
+      }
+      const event = parsed.event
 
       switch (event.type) {
         case "thinking_token":
@@ -278,7 +298,13 @@ async function runStream(body: ReadableStream<Uint8Array>, threadId: string, tar
           updateMsg((m) => ({ ...m, isStreaming: false, parts: settleFlowSteps(m.parts.map(p => p.type === "thinking" ? { ...p, isStreaming: false } : p)) }))
           break
 
+        case "resumed":
+          // A replayed turn reaching the point where it was resumed (after a reload, see lib/run-stream.ts).
+          updateMsg((m) => ({ ...m, parts: settleOpenTools(m.parts) }))
+          break
+
         case "done":
+          ended = true
           updateMsg((m) => ({ ...m, isStreaming: false, parts: settleFlowSteps(m.parts.map(p => p.type === "thinking" ? { ...p, isStreaming: false } : p)) }))
           break
 
@@ -287,8 +313,92 @@ async function runStream(body: ReadableStream<Uint8Array>, threadId: string, tar
           break
       }
       prevEventType = event.type
+      if (pendingId) {
+        lastEventId = pendingId
+        pendingId = null
+      }
     }
   }
+  return { ended, lastEventId }
+}
+
+type TokenGetter = () => string | null | undefined
+
+const LOST_TEXT = "Lost the connection to this response. Reload the page to see where it is."
+
+// Follow the thread's turn into message `targetId` until it ends, reconnecting after a cut connection. `after`: the id
+// of the last event this tab already shows (null: from the start of the turn).
+async function followTurn(tid: string, targetId: string, after: string | null, token: TokenGetter): Promise<FollowOutcome> {
+  _setLoading(tid, true)
+  try {
+    const outcome = await followRun({
+      after,
+      open: (from) => apiFetch(watchPath(tid, from), token()).catch(() => null),
+      read: (body) => runStream(body, tid, targetId),
+    })
+    if (outcome !== "done") {
+      _msgs.set(tid, (_msgs.get(tid) ?? []).map(m => m.id !== targetId ? m : {
+        ...m,
+        isStreaming: false,
+        parts: outcome === "lost" ? [...m.parts, { type: "text" as const, content: LOST_TEXT }] : m.parts,
+      }))
+      _notify(tid)
+    }
+    return outcome
+  } finally {
+    _setLoading(tid, false)
+  }
+}
+
+type HistoryResponse = {
+  messages: {
+    role: string
+    parts: MessagePart[]
+    usage?: Message["usage"]
+    trace_id?: string
+    rating?: "up" | "down" | null
+    comment?: string | null
+  }[]
+  is_pending: boolean
+  // A turn is still running (in any tab, or none): `messages` stop before it, `turn` is its user message, and the
+  // answer is replayed from the backend's record of the turn, then followed live.
+  running?: boolean
+  turn?: { role: "user"; parts: MessagePart[] } | null
+}
+
+// Load a conversation's messages. If a turn is still running (the page was reloaded, or it was started in another
+// tab), show its user message and follow its answer: replayed from its first word, then live. Once it ends, load the
+// saved messages again, so the page shows what any later visit will.
+async function openHistory(id: string, token: TokenGetter): Promise<boolean> {
+  if (_loading.get(id)) return false // this tab is following a turn here already
+  const res = await apiFetch(`/api/v1/conversations/${id}/messages`, token())
+  const data: HistoryResponse = await res.json()
+  const loaded: Message[] = data.messages.map((m) => ({
+    id: makeId(),
+    role: m.role as "user" | "assistant" | "system",
+    parts: m.parts,
+    isStreaming: false,
+    usage: m.usage,
+    trace_id: m.trace_id,
+    rating: m.rating,
+    comment: m.comment,
+  }))
+  const running = !!data.running
+  const answerId = makeId()
+  if (running) {
+    if (data.turn) loaded.push({ id: makeId(), role: "user", parts: data.turn.parts, isStreaming: false })
+    loaded.push({ id: answerId, role: "assistant", parts: [], isStreaming: true })
+  }
+  _msgs.set(id, loaded)
+  // A running turn is not an interrupted one.
+  _interrupted.set(id, running ? false : (data.is_pending ?? false))
+  _notify(id)
+  if (running) {
+    void followTurn(id, answerId, null, token).then((outcome) => {
+      if (outcome !== "lost") return openHistory(id, token)
+    })
+  }
+  return data.is_pending ?? false
 }
 
 // ── Hook ──────────────────────────────────────────────────────────────────────
@@ -296,6 +406,10 @@ export function useChat(threadId: string | null) {
   const [, rerender] = useState(0)
   const { data: session } = useSession()
   const accessToken = session?.accessToken
+  // Read when a stream (re)connects, which can be long after the call that started it: always the newest token.
+  const tokenRef = useRef(accessToken)
+  useEffect(() => { tokenRef.current = accessToken }, [accessToken])
+  const getToken = useCallback(() => tokenRef.current, [])
 
   // Subscribe to updates for this thread
   useEffect(() => {
@@ -315,48 +429,13 @@ export function useChat(threadId: string | null) {
   const sendFailed = threadId ? !!_failedSend.get(threadId) : false
   const contextTokens = threadId ? (_contextTokens.get(threadId) ?? null) : null
 
-  const loadHistory = useCallback(async (id: string): Promise<boolean> => {
-    const res = await apiFetch(`/api/v1/conversations/${id}/messages`, accessToken)
-    const data: {
-      messages: {
-        role: string
-        parts: MessagePart[]
-        usage?: Message["usage"]
-        trace_id?: string
-        rating?: "up" | "down" | null
-        comment?: string | null
-      }[]
-      is_pending: boolean
-    } = await res.json()
-    const loaded: Message[] = data.messages.map((m) => ({
-      id: makeId(),
-      role: m.role as "user" | "assistant" | "system",
-      parts: m.parts,
-      isStreaming: false,
-      usage: m.usage,
-      trace_id: m.trace_id,
-      rating: m.rating,
-      comment: m.comment,
-    }))
-    _msgs.set(id, loaded)
-    _interrupted.set(id, data.is_pending ?? false)
-    _notify(id)
-    return data.is_pending ?? false
-  }, [accessToken])
+  const loadHistory = useCallback((id: string): Promise<boolean> => openHistory(id, getToken), [getToken])
 
-  const _doStream = useCallback(async (body: ReadableStream<Uint8Array>, tid: string, targetId: string) => {
-    _setLoading(tid, true)
-    try {
-      await runStream(body, tid, targetId)
-    } catch {
-      _msgs.set(tid, (_msgs.get(tid) ?? []).map(m =>
-        m.id === targetId ? { ...m, parts: [{ type: "text" as const, content: "Failed to connect to server." }], isStreaming: false } : m
-      ))
-      _notify(tid)
-    } finally {
-      _setLoading(tid, false)
-    }
-  }, [])
+  // A turn was started (202): follow it from `after` in the answer, the last event this tab already shows.
+  const _follow = useCallback(async (res: Response, tid: string, targetId: string) => {
+    const started = (await res.json().catch(() => null)) as { after?: string } | null
+    await followTurn(tid, targetId, started?.after ?? null, getToken)
+  }, [getToken])
 
   const sendMessage = useCallback(
     async (content: string, thinking_effort: ThinkingEffort = "high", model?: Model, subagentModel?: Model, webSearch: boolean = true) => {
@@ -373,7 +452,7 @@ export function useChat(threadId: string | null) {
       _msgs.set(threadId, [...(_msgs.get(threadId) ?? []), userMsg, assistantMsg])
       _notify(threadId)
 
-      const res = await apiFetch("/api/v1/chat/stream", accessToken, {
+      const res = await apiFetch("/api/v1/chat/runs", accessToken, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -386,7 +465,7 @@ export function useChat(threadId: string | null) {
         }),
       }).catch(() => null)
 
-      if (!res?.body || !res.ok) {
+      if (!res?.ok) {
         _msgs.set(threadId, (_msgs.get(threadId) ?? []).map(m =>
           m.id === assistantId ? { ...m, parts: [{ type: "text" as const, content: failureText(res, "Failed to connect to server.") }], isStreaming: false } : m
         ))
@@ -396,9 +475,9 @@ export function useChat(threadId: string | null) {
         _notify(threadId)
         return
       }
-      await _doStream(res.body, threadId, assistantId)
+      await _follow(res, threadId, assistantId)
     },
-    [threadId, accessToken, _doStream]
+    [threadId, accessToken, _follow]
   )
 
   // Send the refused message again, exactly as it was. The failed pair is removed first so it is not shown twice.
@@ -433,16 +512,11 @@ export function useChat(threadId: string | null) {
         // tool_end from this new stream. Resolve any still-running/streaming
         // badges now so they don't spin forever; the resume stream then adds
         // its own fresh badge for the retried call.
-        const parts = m.parts.map(p =>
-          p.type === "tool" && p.tool.status !== "done"
-            ? { ...p, tool: { ...p.tool, status: "done" as const } }
-            : p
-        )
-        return { ...m, parts, isStreaming: true }
+        return { ...m, parts: settleOpenTools(m.parts), isStreaming: true }
       }))
       _notify(threadId)
 
-      const res = await apiFetch("/api/v1/chat/resume", accessToken, {
+      const res = await apiFetch("/api/v1/chat/runs/resume", accessToken, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -454,16 +528,16 @@ export function useChat(threadId: string | null) {
         }),
       }).catch(() => null)
 
-      if (!res?.body || !res.ok) {
+      if (!res?.ok) {
         _msgs.set(threadId, (_msgs.get(threadId) ?? []).map(m =>
           m.id === resumeId ? { ...m, parts: [...m.parts, { type: "text" as const, content: failureText(res, "Failed to resume.") }], isStreaming: false } : m
         ))
         _notify(threadId)
         return
       }
-      await _doStream(res.body, threadId, resumeId)
+      await _follow(res, threadId, resumeId)
     },
-    [threadId, accessToken, _doStream]
+    [threadId, accessToken, _follow]
   )
 
   const resumeClarify = useCallback(
@@ -485,16 +559,11 @@ export function useChat(threadId: string | null) {
         // ask_user call from scratch with a fresh run_id, so its tool_start
         // (already suppressed as a badge, but tracked internally) will never
         // get a matching tool_end from this new stream.
-        const parts = m.parts.map(p =>
-          p.type === "tool" && p.tool.status !== "done"
-            ? { ...p, tool: { ...p.tool, status: "done" as const } }
-            : p
-        )
-        return { ...m, parts, isStreaming: true }
+        return { ...m, parts: settleOpenTools(m.parts), isStreaming: true }
       }))
       _notify(threadId)
 
-      const res = await apiFetch("/api/v1/chat/resume_clarify", accessToken, {
+      const res = await apiFetch("/api/v1/chat/runs/resume_clarify", accessToken, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -506,24 +575,25 @@ export function useChat(threadId: string | null) {
         }),
       }).catch(() => null)
 
-      if (!res?.body || !res.ok) {
+      if (!res?.ok) {
         _msgs.set(threadId, (_msgs.get(threadId) ?? []).map(m =>
           m.id === resumeId ? { ...m, parts: [...m.parts, { type: "text" as const, content: failureText(res, "Failed to resume.") }], isStreaming: false } : m
         ))
         _notify(threadId)
         return
       }
-      await _doStream(res.body, threadId, resumeId)
+      await _follow(res, threadId, resumeId)
     },
-    [threadId, accessToken, _doStream]
+    [threadId, accessToken, _follow]
   )
 
   const stopMessage = useCallback(async () => {
     if (!threadId) return
     // No need to touch local state here: the in-flight runStream() for this
     // thread will receive the backend's "stopped" + "done" SSE lines once
-    // chat_service.stop() cancels the run, and _doStream's `finally` clears
-    // isLoading the same way it does for a normal completion.
+    // chat_service.stop() cancels the run, and followTurn's `finally` clears
+    // isLoading the same way it does for a normal completion. That holds for a
+    // turn this tab picked up after a reload too.
     await apiFetch("/api/v1/chat/stop", accessToken, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
